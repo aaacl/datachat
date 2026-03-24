@@ -1,0 +1,152 @@
+# DataChat — Architecture technique
+
+## Vue d'ensemble
+
+DataChat est une web app Next.js qui permet aux PME de poser des questions en langage naturel sur leurs données et recevoir des réponses texte + graphiques.
+
+## Flow utilisateur
+
+```
+Inscription → Upload CSV/Excel → Aperçu données → Chat → Question → Réponse + Graphique
+```
+
+## Flow technique détaillé
+
+### Upload et parsing
+
+1. L'utilisateur sélectionne un fichier CSV ou Excel
+2. Papa Parse (CSV) ou SheetJS (Excel) parse le fichier côté client (navigateur)
+3. On extrait :
+   - headers : ["date", "produit", "quantite", "prix", "total"]
+   - types détectés : ["date", "string", "number", "number", "number"]
+   - rowCount : 1523
+   - sample : les 5 premières lignes
+4. Petits fichiers (<500 lignes) : les données restent en mémoire côté client
+5. Gros fichiers (>500 lignes) : les données sont insérées dans une table Supabase temporaire
+
+### Analyse par Claude
+
+Pour les petits fichiers :
+```
+System prompt : "Tu es un analyste de données. Voici un dataset..."
++ schéma des colonnes et types
++ toutes les données (ou un échantillon si trop gros)
++ "Réponds TOUJOURS en JSON avec le format {answer, chart}"
+```
+
+Pour les gros fichiers (NL-to-SQL) :
+```
+System prompt : "Tu es un analyste SQL. Voici le schéma d'une table..."
++ schéma de la table Supabase
++ "Génère une requête SQL pour répondre à la question"
++ On exécute la requête SQL via Supabase
++ On envoie le résultat à Claude pour générer la réponse + le graphique
+```
+
+### Format de réponse Claude
+
+```json
+{
+  "answer": "Votre produit le plus vendu est le T-shirt Bleu avec 342 ventes.",
+  "chart": {
+    "type": "bar | line | pie | area",
+    "title": "Ventes par produit",
+    "data": [
+      {"name": "T-shirt Bleu", "value": 342},
+      {"name": "Pantalon Noir", "value": 287}
+    ],
+    "xKey": "name",
+    "yKey": "value"
+  },
+  "sql": "SELECT produit, COUNT(*) as total FROM data GROUP BY produit ORDER BY total DESC LIMIT 10"
+}
+```
+
+## Schéma base de données Supabase
+
+### Table : profiles
+```sql
+CREATE TABLE profiles (
+  id UUID REFERENCES auth.users PRIMARY KEY,
+  email TEXT NOT NULL,
+  full_name TEXT,
+  created_at TIMESTAMP DEFAULT NOW()
+);
+```
+
+### Table : datasets
+```sql
+CREATE TABLE datasets (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  columns JSONB NOT NULL,       -- [{"name": "date", "type": "date"}, ...]
+  row_count INTEGER NOT NULL,
+  sample_data JSONB,            -- 5 premières lignes
+  storage_table TEXT,           -- nom de la table Supabase si gros fichier
+  created_at TIMESTAMP DEFAULT NOW()
+);
+```
+
+### Table : conversations
+```sql
+CREATE TABLE conversations (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  dataset_id UUID REFERENCES datasets(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+  created_at TIMESTAMP DEFAULT NOW()
+);
+```
+
+### Table : messages
+```sql
+CREATE TABLE messages (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  content TEXT NOT NULL,
+  chart_config JSONB,          -- config du graphique si applicable
+  sql_query TEXT,              -- requête SQL générée si applicable
+  created_at TIMESTAMP DEFAULT NOW()
+);
+```
+
+## APIs (Next.js API Routes)
+
+### POST /api/analyze
+- Input : { datasetId, question, conversationId }
+- Process : charge le dataset → construit le prompt → appelle Claude → parse la réponse
+- Output : { answer, chart, sql }
+
+### POST /api/upload
+- Input : FormData avec le fichier
+- Process : parse → détecte colonnes/types → stocke métadonnées → si gros fichier, crée table SQL
+- Output : { datasetId, columns, rowCount, sample }
+
+## Variables d'environnement (.env.local)
+
+```
+NEXT_PUBLIC_SUPABASE_URL=https://xxx.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=xxx
+SUPABASE_SERVICE_ROLE_KEY=xxx
+ANTHROPIC_API_KEY=xxx
+```
+
+## Sécurité
+
+- Row Level Security (RLS) sur Supabase : chaque utilisateur ne voit que ses propres données
+- API key Claude uniquement côté serveur (API routes)
+- CORS configuré
+- Rate limiting basique sur /api/analyze (pour éviter l'abus API)
+
+## Types de graphiques supportés
+
+| Type | Quand l'utiliser |
+|------|-----------------|
+| bar | Comparaison entre catégories |
+| line | Évolution dans le temps |
+| pie | Répartition / proportions |
+| area | Évolution avec volume |
+
+Claude choisit automatiquement le type le plus adapté à la question.
